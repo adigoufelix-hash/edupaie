@@ -1,17 +1,17 @@
 from PySide6.QtCore import QDate, Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDateEdit, QHBoxLayout,
-                               QLabel, QMessageBox, QPushButton, QTableWidget,
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDateEdit, QHBoxLayout, QLabel,
+                               QMessageBox, QPushButton, QSpinBox, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from edupaie.services.export_excel import exporter_impayes
+from edupaie.services.impayes_filtre import filtrer, repartition
 from edupaie.services.impayes_pdf import generer_impayes_pdf
 from edupaie.services.paiement_service import ErreurMetier
 from edupaie.ui.contact_dialog import ContactDialog
+from edupaie.ui.fichiers import apres_export
 from edupaie.ui.paiement_dialog import fcfa
 from edupaie.ui.style import preparer_table
-from edupaie.ui.fichiers import apres_export
-
 
 
 def _date_fr(iso: str) -> str:
@@ -24,7 +24,8 @@ class ImpayesPage(QWidget):
         super().__init__()
         self.service = service
         self.dossier_pdf, self.dossier_excel = dossier_pdf, dossier_excel
-        self.resultat = None
+        self.complet = None    # tous les impayés à la date choisie
+        self.resultat = None   # ceux qui passent le filtre de montant : ce qu'on voit et exporte
 
         self.date = QDateEdit(QDate.currentDate())
         self.date.setCalendarPopup(True)
@@ -33,6 +34,20 @@ class ImpayesPage(QWidget):
         self.classe.addItem("Toutes les classes", None)
         for c in service.classes():
             self.classe.addItem(c, c)
+
+        # Filtre par montant en retard : « jusqu'à » (inférieur ou égal) ou « plus de »
+        self.mode = QComboBox()
+        self.mode.addItem("Tous les montants", "tous")
+        self.mode.addItem("Jusqu'à (inférieur ou égal)", "jusqu_a")
+        self.mode.addItem("Plus de (supérieur)", "plus_de")
+        self.seuil = QSpinBox()
+        self.seuil.setRange(0, 100_000_000)
+        self.seuil.setSingleStep(1000)
+        self.seuil.setValue(10000)
+        self.seuil.setSuffix(" FCFA")
+        self.seuil.setGroupSeparatorShown(True)
+        self.seuil.setAccelerated(True)
+        self.seuil.setEnabled(False)
 
         self.resume = QLabel()
         self.resume.setTextFormat(Qt.TextFormat.RichText)
@@ -64,40 +79,72 @@ class ImpayesPage(QWidget):
         haut.addWidget(QLabel("En retard au"))
         haut.addWidget(self.date)
         haut.addWidget(self.classe, 1)
+        filtre = QHBoxLayout()
+        filtre.addWidget(QLabel("Montant en retard"))
+        filtre.addWidget(self.mode)
+        filtre.addWidget(self.seuil)
+        filtre.addStretch(1)
         bas = QHBoxLayout()
         for b in (whatsapp, contact, pdf, excel):
             bas.addWidget(b)
         mise_en_page = QVBoxLayout(self)
         mise_en_page.addLayout(haut)
+        mise_en_page.addLayout(filtre)
         mise_en_page.addWidget(self.resume)
         mise_en_page.addWidget(self.table)
         mise_en_page.addLayout(bas)
 
         self.date.dateChanged.connect(self.recharger)
         self.classe.currentIndexChanged.connect(self.recharger)
+        self.mode.currentIndexChanged.connect(self._appliquer)
+        self.seuil.valueChanged.connect(self._appliquer)
         self.recharger()
 
     def _iso(self) -> str:
         return self.date.date().toString(Qt.DateFormat.ISODate)
 
     def recharger(self, *_):
+        """Recalcule les impayés (date ou classe changée), puis applique le filtre de montant."""
         try:
-            self.resultat = self.service.impayes(self._iso(), self.classe.currentData())
+            self.complet = self.service.impayes(self._iso(), self.classe.currentData())
         except ErreurMetier as e:
-            self.resultat = None
+            self.complet = self.resultat = None
             self.table.setRowCount(0)
             self.resume.setText(f"<span style='color:#991b1b'>{e}</span>")
             return
-        r = self.resultat
-        lignes = r["lignes"]
-        if lignes:
-            texte = f"<b>{fcfa(r['total_retard'])}</b> en retard - {len(lignes)} élève(s)"
-        else:
+        self._appliquer()
+
+    def _appliquer(self, *_):
+        """Applique le filtre de montant à la liste déjà calculée (sans refaire le calcul)."""
+        if self.complet is None:
+            return
+        mode, seuil = self.mode.currentData(), self.seuil.value()
+        self.seuil.setEnabled(mode != "tous")
+        self.resultat = r = filtrer(self.complet, mode, seuil)
+        lignes, complet = r["lignes"], self.complet
+
+        if not complet["lignes"]:
             texte = "Aucun élève en retard à cette date."
-        if r["sans_echeancier"]:
-            texte += (f"<br>{r['sans_echeancier']} élève(s) sont dans des classes sans "
+        else:
+            if mode == "tous":
+                texte = (f"<b>{fcfa(r['total_retard'])}</b> en retard - "
+                         f"{len(lignes)} élève(s)")
+            elif lignes:
+                texte = (f"<b>{fcfa(r['total_retard'])}</b> en retard - {len(lignes)} élève(s) "
+                         f"<span style='color:#6b7280'>({r['filtre']} ; liste complète : "
+                         f"{len(complet['lignes'])} élève(s), "
+                         f"{fcfa(complet['total_retard'])})</span>")
+            else:
+                texte = "Aucun élève dans cette tranche de montants."
+            p = repartition(complet, seuil)
+            texte += (f"<br>Jusqu'à {fcfa(seuil)} : {p['jusqu_a']['nb']} élève(s) "
+                      f"({fcfa(p['jusqu_a']['total'])}) - Plus de {fcfa(seuil)} : "
+                      f"{p['plus_de']['nb']} élève(s) ({fcfa(p['plus_de']['total'])})")
+        if complet["sans_echeancier"]:
+            texte += (f"<br>{complet['sans_echeancier']} élève(s) sont dans des classes sans "
                       "échéancier (non suivis).")
         self.resume.setText(texte)
+
         self.table.setRowCount(len(lignes))
         for i, l in enumerate(lignes):
             valeurs = [l["nom"], l["classe"], l["tranche"], _date_fr(l["date_limite"]),
@@ -133,8 +180,7 @@ class ImpayesPage(QWidget):
         ligne = self._ligne()
         if ligne is None:
             return
-        if ContactDialog(self.service, ligne["eleve_id"], ligne["nom"],
-                         self).exec():
+        if ContactDialog(self.service, ligne["eleve_id"], ligne["nom"], self).exec():
             self.recharger()
 
     def _vide(self) -> bool:
@@ -143,17 +189,22 @@ class ImpayesPage(QWidget):
             return True
         return False
 
-    def _exporter(self, fonction, dossier):
+    def _exporter_pdf(self):
         if self._vide():
             return
         try:
-            chemin = fonction(self.resultat, dossier)
+            chemin = generer_impayes_pdf(self.resultat, self.dossier_pdf)
+        except OSError as e:
+            QMessageBox.warning(self, "Export impossible", str(e))
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(chemin.resolve())))
+
+    def _exporter_excel(self):
+        if self._vide():
+            return
+        try:
+            chemin = exporter_impayes(self.resultat, self.dossier_excel)
         except OSError as e:
             QMessageBox.warning(self, "Export impossible", str(e))
             return
         apres_export(self, chemin)
-    def _exporter_pdf(self):
-        self._exporter(generer_impayes_pdf, self.dossier_pdf)
-
-    def _exporter_excel(self):
-        self._exporter(exporter_impayes, self.dossier_excel)
